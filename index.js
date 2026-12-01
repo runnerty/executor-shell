@@ -16,6 +16,10 @@ class shellExecutor extends Executor {
     const endOptions = { end: 'end' };
     const shell = {};
     this.debug = execValues.debug || false;
+    // State of this execution: a kill only affects the execution it interrupts, not a later retry.
+    const execution = { killed: false };
+    this.execution = execution;
+    this.pid = undefined;
 
     if (this.debug) this.logger.log('info', 'SHELL DEBUG - INIT:', execValues);
 
@@ -37,8 +41,8 @@ class shellExecutor extends Executor {
 
     try {
       const res = await this.execCommand(execValues, shell.command_executed, true);
-      if (!this.killing) {
-        this.killing = false;
+      // A killed execution is ended by kill():
+      if (!execution.killed) {
         if (res.code === 0) {
           endOptions.end = 'end';
           endOptions.msg_output = res.stdout;
@@ -57,7 +61,6 @@ class shellExecutor extends Executor {
               endOptions.messageLog = ' ERROR: THE OUTPUT PROCESS IS NOT A VALID JSON OBJECT:' + res.stdout;
               endOptions.err_output = ' ERROR: THE OUTPUT PROCESS IS NOT A VALID JSON OBJECT:' + res.stdout;
               endOptions.msg_output = ' ERROR: THE OUTPUT PROCESS IS NOT A VALID JSON OBJECT:' + res.stdout;
-              this.end(endOptions);
             }
           }
           this.end(endOptions);
@@ -71,6 +74,7 @@ class shellExecutor extends Executor {
         }
       }
     } catch (err) {
+      if (execution.killed) return;
       endOptions.end = 'error';
       endOptions.messageLog = ' ERROR: ' + err;
       endOptions.err_output = err;
@@ -199,13 +203,14 @@ class shellExecutor extends Executor {
         if (this.debug) this.logger.log('info', `SHELL DEBUG -  Real command:${command}`);
 
         shell.proc = spawn(command, [], { shell: true });
+        // The pid is known as soon as the process is spawned (a command may never write to stdout):
+        if (getPID) {
+          this.pid = shell.proc.pid;
+          if (this.debug) this.logger.log('info', `SHELL DEBUG - PID:${this.pid}`);
+        }
 
         shell.proc.stdout.on('data', chunk => {
           stdout += chunk;
-          if (getPID) {
-            this.pid = shell.proc.pid;
-            if (this.debug) this.logger.log('info', `SHELL DEBUG - DATA. PID:${this.pid}`);
-          }
         });
         shell.proc.stderr.on('data', chunk => {
           stderr += chunk;
@@ -223,72 +228,64 @@ class shellExecutor extends Executor {
     });
   }
 
-  async killChildProcess(pid, execValues) {
-    const command = 'kill -s SIGKILL ' + pid;
-    try {
-      await this.execCommand(execValues, command);
-      if (this.debug) this.logger.log('info', `SHELL DEBUG - killChildProcess. COMMAND:${command}: Success.`);
-    } catch (err) {
-      if (this.debug) this.logger.log('info', `SHELL DEBUG - killChildProcess. COMMAND:${command}: Error:`, err);
-      throw err;
-    }
-  }
-
-  async killChildsProcess(pidLines, times, pidParent, execValues) {
-    try {
-      if (times === -1) {
-        await this.killChildProcess(pidParent, execValues);
-      } else {
-        const procLine = pidLines[times];
-        const proc = procLine.trim().split(/\s+/);
-
-        if (proc[1] === pidParent) {
-          this.killChildsProcess(pidLines, pidLines.length - 2, proc[2], execValues).catch();
-          times--;
-          await this.killChildsProcess(pidLines, times, pidParent, execValues);
-        } else {
-          times--;
-          await this.killChildsProcess(pidLines, times, pidParent, execValues);
-        }
-      }
-    } catch (err) {
-      throw err;
-    }
-  }
-
+  /**
+   * Kills a process and all its descendants (locally, or on the remote host of the executor).
+   */
   async killProcess(pid, execValues) {
-    try {
-      const res = await this.execCommand(execValues, 'ps -A -o comm,ppid,pid,stat');
-      if (res.signal !== 'SIGKILL') {
-        if (res.code === 0) {
-          const pidList = res.stdout.split('\n');
-          const numItemsList = pidList.length - 2;
-          await this.killChildsProcess(pidList, numItemsList, pid, execValues);
-        } else {
-          throw new Error(res);
-        }
-      }
-    } catch (err) {
-      throw err;
+    // Nothing to kill if the command has not started. The pid may come from a remote output: digits only.
+    if (!/^\d+$/.test(String(pid))) return;
+
+    const res = await this.execCommand(execValues, 'ps -A -o ppid,pid');
+    if (res.code !== 0) {
+      throw new Error(`listing processes (ps): ${res.stderr || res.err || res.code}`);
     }
+
+    const childrenOf = {};
+    for (const line of res.stdout.split('\n')) {
+      const match = line.match(/^\s*(\d+)\s+(\d+)\s*$/);
+      if (!match) continue;
+      const ppid = match[1];
+      if (!childrenOf[ppid]) childrenOf[ppid] = [];
+      childrenOf[ppid].push(match[2]);
+    }
+
+    const pidsToKill = [];
+    const pending = [String(pid)];
+    while (pending.length) {
+      const current = pending.shift();
+      pidsToKill.push(current);
+      pending.push(...(childrenOf[current] || []));
+    }
+
+    const command = 'kill -9 ' + pidsToKill.join(' ');
+    // Some of them may already be gone: the exit code of kill is not an error.
+    await this.execCommand(execValues, command);
+    if (this.debug) this.logger.log('info', `SHELL DEBUG - killProcess. COMMAND:${command}`);
   }
 
-  async kill(execValues, reason) {
-    const endOptions = { end: 'end' };
-    this.killing = true;
+  /**
+   * @param execValues
+   * @param {string} reason - e.g. 'timeout' or the request of a user.
+   * @param {object} [options] - options.end: 'error' ends the process with error (timeout action), otherwise 'end'.
+   */
+  async kill(execValues, reason, options) {
+    const endOptions = { end: options && options.end === 'error' ? 'error' : 'end' };
+    if (this.execution) this.execution.killed = true;
 
     try {
       await this.killProcess(this.pid, execValues);
-      endOptions.end = 'end';
       endOptions.msg_output = 'KILLED ' + reason;
-      this.end(endOptions);
+      if (endOptions.end === 'error') {
+        endOptions.err_output = 'KILLED ' + reason;
+        endOptions.messageLog = ' ERROR: KILLED ' + reason;
+      }
     } catch (err) {
       endOptions.end = 'error';
       endOptions.messageLog = ' ERROR: KILLING:' + reason + err;
       endOptions.err_output = err;
       endOptions.msg_output = err;
-      this.end(endOptions);
     }
+    this.end(endOptions);
   }
 }
 

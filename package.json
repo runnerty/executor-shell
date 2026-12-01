@@ -1,6 +1,6 @@
 {
   "name": "@runnerty/executor-shell",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "description": "Runnerty module: shell executor",
   "author": "Runnerty Tech",
   "license": "MIT",
@@ -22,7 +22,8 @@
   },
   "homepage": "https://github.com/runnerty/executor-shell#readme",
   "scripts": {
-    "lint": "eslint '**/*.js' && prettier --check '**'"
+    "lint": "eslint '**/*.js' && prettier --check '**'",
+    "test": "node --test"
   },
   "dependencies": {
     "@runnerty/module-core": "~3.1.0",
@@ -33,5 +34,11 @@
     "eslint-config-prettier": "^8.3.0",
     "eslint-plugin-prettier": "^4.0.0",
     "prettier": "^2.5.1"
-  }
+  },
+  "files": [
+    "index.js",
+    "schema.json",
+    "scaffold/",
+    "CHANGELOG.md"
+  ]
 }
