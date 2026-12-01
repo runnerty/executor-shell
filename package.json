@@ -38,6 +38,7 @@
   "files": [
     "index.js",
     "schema.json",
-    "scaffold/"
+    "scaffold/",
+    "CHANGELOG.md"
   ]
 }
